@@ -28,6 +28,14 @@ parameters:
       - dev
       - staging
       - prod
+  - name: failOnSeverity
+    displayName: Fail build on vuln severity (NONE = report only)
+    type: string
+    default: CRITICAL
+    values:
+      - CRITICAL
+      - HIGH,CRITICAL
+      - NONE
 
 trigger:
   branches:
@@ -119,6 +127,73 @@ stages:
           - script: docker build -t $(imageRepository):$(Build.BuildId) .
             displayName: Validate Docker build
             workingDirectory: $(workingDir)
+          # ---- Security scan: image OS + dependency CVEs (Trivy) ----
+          # Scan the freshly built image (Alpine base layer + installed Python
+          # deps) for known vulnerabilities. Earliest safe point: the image must
+          # exist, and because BuildPush depends on Validate, a vulnerable image
+          # is blocked from reaching ACR or any environment. Also runs on PRs.
+          # Trivy runs from its official container (no fragile install script):
+          # mount the Docker socket so it reads the local image from the host
+          # daemon, a cache dir so the vuln DB downloads once, the HTML template,
+          # and the report output dir.
+          - script: |
+              set -euo pipefail
+              IMAGE=$(imageRepository):$(Build.BuildId)
+              REPORT_DIR="$(Build.ArtifactStagingDirectory)/trivy"
+              CACHE_DIR="$(Agent.TempDirectory)/trivy-cache"
+              mkdir -p "$REPORT_DIR" "$CACHE_DIR"
+              # HTML report template (matches the pinned Trivy version).
+              curl -sfL -o "$(Agent.TempDirectory)/html.tpl" \
+                "https://raw.githubusercontent.com/aquasecurity/trivy/v0.58.1/contrib/html.tpl"
+              # HTML report (HIGH+CRITICAL, OS + deps). First run updates the DB.
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                -v "$CACHE_DIR":/root/.cache/trivy \
+                -v "$(Agent.TempDirectory)/html.tpl":/html.tpl:ro \
+                -v "$REPORT_DIR":/report \
+                aquasec/trivy:0.58.1 image \
+                  --scanners vuln --severity HIGH,CRITICAL \
+                  --format template --template "@/html.tpl" \
+                  --output /report/trivy-report.html \
+                  "$IMAGE"
+              # Quick glance in the build log (DB already cached).
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                -v "$CACHE_DIR":/root/.cache/trivy \
+                aquasec/trivy:0.58.1 image \
+                  --scanners vuln --severity HIGH,CRITICAL --format table \
+                  --skip-db-update "$IMAGE"
+            displayName: Scan image (Trivy via Docker, generate HTML report)
+          # Publish the report even when the gate below fails the build.
+          - task: PublishPipelineArtifact@1
+            displayName: Publish vulnerability report (HTML)
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/trivy
+              artifact: trivy-vulnerability-report
+          # Render the HTML report as a tab in the run UI. Requires the
+          # "Publish HTML Report" extension (JakubRumpca.azure-pipelines-html-report)
+          # installed in the Azure DevOps org. succeededOrFailed() so the tab
+          # appears even on a red (gated) build.
+          - task: PublishHtmlReport@1
+            displayName: Publish Trivy report tab
+            condition: succeededOrFailed()
+            inputs:
+              reportDir: $(Build.ArtifactStagingDirectory)/trivy/trivy-report.html
+              tabName: Trivy Report
+          - ${{ if ne(parameters.failOnSeverity, 'NONE') }}:
+              - script: |
+                  set -euo pipefail
+                  IMAGE=$(imageRepository):$(Build.BuildId)
+                  # Gate on FIXABLE findings only (--ignore-unfixed) so unfixable
+                  # base-image CVEs don't block; report above still lists them all.
+                  docker run --rm \
+                    -v /var/run/docker.sock:/var/run/docker.sock \
+                    -v "$(Agent.TempDirectory)/trivy-cache":/root/.cache/trivy \
+                    aquasec/trivy:0.58.1 image \
+                      --scanners vuln --severity ${{ parameters.failOnSeverity }} \
+                      --ignore-unfixed --exit-code 1 --skip-db-update "$IMAGE"
+                displayName: Fail on ${{ parameters.failOnSeverity }} vulnerabilities
 
   # ---------------------------------------------------------------------------
   # Build the image once and push it to the shared ACR, tagged with both a
