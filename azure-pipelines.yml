@@ -28,6 +28,14 @@ parameters:
       - dev
       - staging
       - prod
+  - name: failOnSeverity
+    displayName: Fail build on vuln severity (NONE = report only)
+    type: string
+    default: CRITICAL
+    values:
+      - CRITICAL
+      - HIGH,CRITICAL
+      - NONE
 
 trigger:
   branches:
@@ -119,6 +127,63 @@ stages:
           - script: docker build -t $(imageRepository):$(Build.BuildId) .
             displayName: Validate Docker build
             workingDirectory: $(workingDir)
+          # ---- Security scan: image OS + dependency CVEs (Trivy) ----
+          # Scan the freshly built image (Alpine base layer + installed Python
+          # deps) for known vulnerabilities. This is the earliest safe point: you
+          # can't scan an image before it exists, and because BuildPush depends on
+          # Validate, a vulnerable image is blocked from ever reaching ACR or an
+          # environment. Also runs on PRs for early feedback.
+          - script: |
+              set -euo pipefail
+              TRIVY_VERSION=v0.58.1
+              BIN_DIR="$(Agent.TempDirectory)/trivy-bin"
+              mkdir -p "$BIN_DIR"
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+                | sh -s -- -b "$BIN_DIR" "$TRIVY_VERSION"
+              # The binary install does not ship the contrib HTML template; fetch
+              # the one matching the pinned version.
+              curl -sfL -o "$(Agent.TempDirectory)/html.tpl" \
+                "https://raw.githubusercontent.com/aquasecurity/trivy/${TRIVY_VERSION}/contrib/html.tpl"
+              echo "##vso[task.prependpath]$BIN_DIR"
+            displayName: Install Trivy
+          - script: |
+              set -euo pipefail
+              IMAGE=$(imageRepository):$(Build.BuildId)
+              REPORT_DIR="$(Build.ArtifactStagingDirectory)/trivy"
+              mkdir -p "$REPORT_DIR"
+              # Human-readable HTML report covering HIGH+CRITICAL (OS + deps).
+              trivy image --scanners vuln --severity HIGH,CRITICAL \
+                --format template --template "@$(Agent.TempDirectory)/html.tpl" \
+                --output "$REPORT_DIR/trivy-report.html" "$IMAGE"
+              # Echo a table to the build log for a quick glance.
+              trivy image --scanners vuln --severity HIGH,CRITICAL --format table "$IMAGE"
+            displayName: Scan image (generate HTML report)
+          # Publish the report even when the gate below fails the build.
+          - task: PublishPipelineArtifact@1
+            displayName: Publish vulnerability report (HTML)
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/trivy
+              artifact: trivy-vulnerability-report
+          # Render the HTML report as a tab in the run UI. Requires the
+          # "Publish HTML Report" extension (JakubRumpca.azure-pipelines-html-report)
+          # installed in the Azure DevOps org. succeededOrFailed() so the tab
+          # appears even on a red (gated) build.
+          - task: PublishHtmlReport@1
+            displayName: Publish Trivy report tab
+            condition: succeededOrFailed()
+            inputs:
+              reportDir: $(Build.ArtifactStagingDirectory)/trivy/trivy-report.html
+              tabName: Trivy Report
+          - ${{ if ne(parameters.failOnSeverity, 'NONE') }}:
+              - script: |
+                  set -euo pipefail
+                  IMAGE=$(imageRepository):$(Build.BuildId)
+                  # Gate on FIXABLE findings only (--ignore-unfixed) so unfixable
+                  # base-image CVEs don't block; report above still lists them all.
+                  trivy image --scanners vuln --severity ${{ parameters.failOnSeverity }} \
+                    --ignore-unfixed --exit-code 1 "$IMAGE"
+                displayName: Fail on ${{ parameters.failOnSeverity }} vulnerabilities
 
   # ---------------------------------------------------------------------------
   # Build the image once and push it to the shared ACR, tagged with both a
