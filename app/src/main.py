@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Query, Request
@@ -15,7 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .open_meteo import UpstreamError, UpstreamTimeoutError
+from .open_meteo import UpstreamError, UpstreamTimeoutError, aclose_client
 from .schemas import ErrorResponse, LocationsResponse, WeatherResponse
 from .service import CityNotFoundError, get_locations, get_weather
 
@@ -76,10 +78,19 @@ def _instrument_requests(fastapi_app: FastAPI) -> None:
 
 _configure_observability()
 
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Close the shared Open-Meteo HTTP client on shutdown."""
+    yield
+    await aclose_client()
+
+
 app = FastAPI(
     title="Weather API",
     description="A small weather demo backed by Open-Meteo (no API key required).",
     version="1.0.0",
+    lifespan=_lifespan,
 )
 _instrument_requests(app)
 

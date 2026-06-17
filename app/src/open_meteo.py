@@ -20,13 +20,44 @@ class UpstreamError(Exception):
     """Raised when an upstream Open-Meteo request fails or is unavailable."""
 
 
+# Reuse a single pooled client across requests. Opening a new AsyncClient (and
+# thus a new TCP connection) per call churns outbound connections, which on
+# Azure Container Apps exhausts the platform's limited SNAT ports and causes
+# intermittent connect timeouts (the request hangs until http_timeout_seconds).
+# A shared client with keep-alive reuses connections instead, so the same few
+# sockets serve every request.
+_client: httpx.AsyncClient | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    """Return the process-wide pooled client, creating it lazily on first use."""
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            timeout=settings.http_timeout_seconds,
+            limits=httpx.Limits(
+                max_connections=100,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
+            ),
+        )
+    return _client
+
+
+async def aclose_client() -> None:
+    """Close the shared client; call on app shutdown."""
+    global _client
+    if _client is not None and not _client.is_closed:
+        await _client.aclose()
+    _client = None
+
+
 async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
     """Perform a GET request and return parsed JSON, mapping failures to typed errors."""
     try:
-        async with httpx.AsyncClient(timeout=settings.http_timeout_seconds) as client:
-            response = await client.get(url, params=params)
-            response.raise_for_status()
-            return response.json()
+        response = await _get_client().get(url, params=params)
+        response.raise_for_status()
+        return response.json()
     except httpx.TimeoutException as exc:
         raise UpstreamTimeoutError("Weather provider timed out") from exc
     except (httpx.HTTPError, ValueError) as exc:
