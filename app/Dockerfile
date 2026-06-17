@@ -1,16 +1,14 @@
 # ---- Build stage: install deps into an isolated virtualenv ----
-# Build on Alpine (musl) too, so pip resolves musllinux wheels that are ABI-
-# compatible with the Alpine runtime below. (Building on glibc/-slim here and
-# copying the venv into Alpine breaks at import: the compiled .so files —
-# pydantic_core, uvloop, cryptography, ... — are glibc-linked and musl can't
-# load them.) build-base/libffi-dev are a safety net so any package without a
-# prebuilt musllinux wheel can compile; they stay in this discarded stage.
-FROM python:3.12-alpine AS build
+# Build on glibc (-slim) so pip resolves manylinux wheels that match the slim
+# runtime below. We deliberately avoid Alpine/musl: musl lacks glibc's RFC 6724
+# address selection, so on hosts with a non-functional IPv6 route (e.g. Azure
+# Container Apps, whose interface has an IPv6 address but no IPv6 egress) musl
+# attempts the AAAA address for dual-stack hosts and the outbound call stalls
+# until timeout. glibc prefers the reachable IPv4 address.
+FROM python:3.12-slim AS build
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
-
-RUN apk add --no-cache build-base libffi-dev
 
 # Self-contained venv so we can copy just /opt/venv into the runtime image.
 RUN python -m venv /opt/venv
@@ -20,8 +18,8 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# ---- Runtime stage: minimal Alpine image with just the venv + app ----
-FROM python:3.12-alpine AS runtime
+# ---- Runtime stage: slim image with just the venv + app ----
+FROM python:3.12-slim AS runtime
 
 # Keep Python output unbuffered and skip .pyc files in the container.
 ENV PYTHONUNBUFFERED=1 \
@@ -30,8 +28,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Dedicated non-root user (Alpine uses addgroup/adduser, not useradd).
-RUN addgroup -S appuser && adduser -S -G appuser appuser
+# Dedicated non-root user (Debian slim uses useradd, not Alpine's adduser).
+RUN useradd --create-home --user-group appuser
 
 # Bring in the pre-built virtualenv and the application source, owned by appuser.
 COPY --from=build --chown=appuser:appuser /opt/venv /opt/venv
